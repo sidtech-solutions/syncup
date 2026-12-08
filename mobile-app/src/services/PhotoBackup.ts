@@ -1,6 +1,8 @@
 import * as MediaLibrary from 'expo-media-library/legacy';
 import * as FileSystem from 'expo-file-system/legacy';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Platform } from 'react-native';
+import { assetUriToPath } from '../fs/assetSourcePath';
 import { copyFile } from '../fs/bridgeFs';
 
 export type FolderStructure = 'flat' | 'byDate' | 'byYearMonth';
@@ -176,16 +178,19 @@ export async function runBackup(
     try {
       const info = await MediaLibrary.getAssetInfoAsync(asset);
 
-      // Build a list of candidate source URIs. localUri is preferred
-      // (it's a file:// path for on-device assets). asset.uri is the
-      // fallback and may be a content:// (Android) or ph:// (iOS) URI.
+      // Candidate source paths for the Go bridge, which can only open real
+      // files. localUri is the file the library resolved for us (it waits
+      // for an iCloud download if needed). asset.uri is the same file on
+      // Android but an opaque ph:// id on iOS, which assetUriToPath drops.
       const candidates: string[] = [];
-      if (info.localUri) candidates.push(info.localUri);
-      if (asset.uri && asset.uri !== info.localUri) candidates.push(asset.uri);
+      for (const uri of [info.localUri, asset.uri]) {
+        const path = assetUriToPath(uri, Platform.OS === 'ios');
+        if (path && !candidates.includes(path)) candidates.push(path);
+      }
 
       if (candidates.length === 0) {
         progress.skipped++;
-        progress.lastSkipReason = `"${asset.filename}": no URI available (iCloud-only?)`;
+        progress.lastSkipReason = `"${asset.filename}": the photo library returned no local file (still in iCloud? check the connection and try again)`;
         onProgress({ ...progress });
         continue;
       }
@@ -218,11 +223,9 @@ export async function runBackup(
       let copied = false;
       let lastErr = '';
 
-      for (const sourceUri of candidates) {
-        if (copied) break;
-        // strip file:// prefix for the Go bridge which takes plain paths
-        const srcPath = sourceUri.replace(/^file:\/\//, '');
-        const dstPath = targetUri.replace(/^file:\/\//, '');
+      // the Go bridge takes plain paths, not file:// URIs
+      const dstPath = targetUri.replace(/^file:\/\//, '');
+      for (const srcPath of candidates) {
         try {
           copyFile(srcPath, dstPath);
           copied = true;
