@@ -189,10 +189,12 @@ export class SyncthingClient {
     return false;
   }
 
-  patchFolder(folderId: string, patch: Partial<FolderConfig>) {
-    return this.request<void>(`/rest/config/folders/${encodeURIComponent(folderId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
+  async patchFolder(folderId: string, patch: Partial<FolderConfig>): Promise<void> {
+    const path = `/rest/config/folders/${encodeURIComponent(folderId)}`;
+    const current = await this.request<FolderConfig>(path);
+    await this.request<void>(path, {
+      method: 'PUT',
+      body: JSON.stringify({ ...current, ...patch }),
     });
   }
 
