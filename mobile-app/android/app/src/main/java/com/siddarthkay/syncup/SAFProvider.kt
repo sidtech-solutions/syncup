@@ -370,26 +370,58 @@ class SAFProvider(private val ctx: Context) : gobridge.SAFBridge {
         val newName = newRelPath.substringAfterLast('/')
         val oldParent = oldRelPath.substringBeforeLast('/', "")
         val newParent = newRelPath.substringBeforeLast('/', "")
+        val moving = oldParent != newParent
+
+        // Moving between directories needs API 24. Refuse before touching
+        // anything, so the caller falls back to copy + delete instead of
+        // being told a file moved that only got renamed in place.
+        if (moving && Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            throw Exception("moving documents is not supported on this Android version: $oldRelPath")
+        }
 
         var docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, oldDocId)
 
         // rename if the filename changed
-        if (oldName != newName) {
-            val renamedUri = DocumentsContract.renameDocument(ctx.contentResolver, docUri, newName)
-            if (renamedUri != null) {
-                docUri = renamedUri
-            }
+        val renamed = oldName != newName
+        if (renamed) {
+            docUri = DocumentsContract.renameDocument(ctx.contentResolver, docUri, newName)
+                ?: throw Exception("renameDocument failed for $oldRelPath")
         }
 
-        // move if the parent directory changed (API 24+)
-        if (oldParent != newParent && android.os.Build.VERSION.SDK_INT >= 24) {
-            val oldParentDocId = resolveDocumentId(treeUri, oldParent)
-                ?: throw Exception("old parent not found: $oldParent")
-            val newParentDocId = resolveDocumentId(treeUri, newParent)
-                ?: throw Exception("new parent not found: $newParent")
-            val oldParentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, oldParentDocId)
-            val newParentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, newParentDocId)
-            DocumentsContract.moveDocument(ctx.contentResolver, docUri, oldParentUri, newParentUri)
+        // move if the parent directory changed
+        if (moving) {
+            try {
+                val oldParentDocId = resolveDocumentId(treeUri, oldParent)
+                    ?: throw Exception("old parent not found: $oldParent")
+                val newParentDocId = resolveDocumentId(treeUri, newParent)
+                    ?: throw Exception("new parent not found: $newParent")
+                val oldParentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, oldParentDocId)
+                val newParentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, newParentDocId)
+                DocumentsContract.moveDocument(ctx.contentResolver, docUri, oldParentUri, newParentUri)
+                    ?: throw Exception("moveDocument failed for $oldRelPath")
+            } catch (e: Exception) {
+                // The file already has its new name but never left its old
+                // directory. Put the name back: the caller will retry by
+                // copying from the old path, and a file left behind under
+                // the new name would be picked up as a new file and synced.
+                // This is what happens on providers that can't move, e.g.
+                // when archiving "a.txt" to ".stversions/a~<timestamp>.txt".
+                if (renamed) {
+                    try {
+                        DocumentsContract.renameDocument(ctx.contentResolver, docUri, oldName)
+                    } catch (undo: Exception) {
+                        Log.w(TAG, "rename: could not restore name of $oldRelPath after failed move", undo)
+                    }
+                }
+                // Neither the old path nor the renamed-in-place one can be
+                // trusted from cache after this.
+                val renamedInPlace = if (oldParent.isEmpty()) newName else "$oldParent/$newName"
+                for (path in listOf(oldRelPath, renamedInPlace)) {
+                    invalidateCache(treeURI, path)
+                    invalidateStatCache(treeURI, path)
+                }
+                throw e
+            }
         }
 
         invalidateCache(treeURI, oldRelPath)
