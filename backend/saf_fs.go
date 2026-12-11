@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/syncthing/syncthing/lib/fs"
@@ -26,7 +27,16 @@ func init() {
 // Framework. Metadata operations delegate to SAFBridge (JNI); data I/O uses
 // file descriptors for zero-copy throughput.
 type safFilesystem struct {
+	// uri is what URI() reports: treeURI, plus "/"+subPath when the
+	// filesystem is rooted below the tree root.
+	uri string
+	// treeURI is the SAF tree the bridge is addressed with.
 	treeURI string
+	// subPath is the directory below the tree root that this filesystem is
+	// rooted at; "" for the tree root itself. This is how the versions
+	// directory is reached: syncthing asks for a filesystem at the folder's
+	// URI with ".stversions" joined onto it.
+	subPath string
 	bridge  SAFBridge
 	options []fs.Option
 
@@ -37,22 +47,105 @@ type safFilesystem struct {
 	recentMu      sync.Mutex
 	recentDir     string
 	recentEntries map[string]safStatJSON
+	recentGen     uint64 // safListingGen when the listing was taken
 }
 
 func newSAFFilesystem(uri string, opts ...fs.Option) (fs.Filesystem, error) {
 	if globalSAFBridge == nil {
 		return nil, errors.New("SAF bridge not initialised")
 	}
+	treeURI, subPath := splitSAFURI(uri)
+	if subPath != "" {
+		uri = treeURI + "/" + subPath
+	} else {
+		uri = treeURI
+	}
 	return &safFilesystem{
-		treeURI: uri,
+		uri:     uri,
+		treeURI: treeURI,
+		subPath: subPath,
 		bridge:  globalSAFBridge,
 		options: opts,
 	}, nil
 }
 
+// splitSAFURI separates a SAF filesystem URI into the tree URI the bridge
+// understands and a path below that tree's root.
+//
+// syncthing handles filesystem URIs as if they were paths: the versioner
+// asks for filepath.Join(folderURI, ".stversions"), and osutil.RenameOrCopy
+// for fs.CommonPrefix of two URIs. Both go through filepath.Clean, which
+// turns "content://" into "content:/", and the first leaves path elements
+// behind the tree's document ID. Android rejects the former as "Invalid URI"
+// and silently ignores the latter, so both are undone here.
+//
+// Anything that isn't recognisably a tree URI is returned untouched.
+func splitSAFURI(uri string) (treeURI, subPath string) {
+	const scheme = "content:"
+	if !strings.HasPrefix(uri, scheme+"/") {
+		return uri, ""
+	}
+	// authority / "tree" / <document id> [ / sub / path ]
+	parts := strings.Split(strings.TrimLeft(uri[len(scheme):], "/"), "/")
+	if len(parts) < 3 || parts[0] == "" || parts[1] != "tree" || parts[2] == "" {
+		return uri, ""
+	}
+	rest := parts[3:]
+	if len(rest) == 2 && rest[0] == "document" {
+		// ".../tree/<id>/document/<id>" addresses one document through
+		// the tree; that is part of the URI, not a sub-path.
+		return scheme + "//" + strings.Join(parts, "/"), ""
+	}
+	return scheme + "//" + strings.Join(parts[:3], "/"), cleanRel(strings.Join(rest, "/"))
+}
+
 func (f *safFilesystem) Type() fs.FilesystemType { return FilesystemTypeSAF }
-func (f *safFilesystem) URI() string             { return f.treeURI }
+func (f *safFilesystem) URI() string             { return f.uri }
 func (f *safFilesystem) Options() []fs.Option    { return f.options }
+
+// inTree maps a name relative to this filesystem's root to a path relative
+// to the SAF tree root, which is what the bridge works with.
+func (f *safFilesystem) inTree(name string) string {
+	name = cleanRel(name)
+	switch {
+	case f.subPath == "":
+		return name
+	case name == "":
+		return f.subPath
+	default:
+		return f.subPath + "/" + name
+	}
+}
+
+// inTreeSplit is inTree, split into parent directory and base name.
+func (f *safFilesystem) inTreeSplit(name string) (dir, base string) {
+	return splitDirBase(f.inTree(name))
+}
+
+func splitDirBase(path string) (dir, base string) {
+	dir = filepath.Dir(path)
+	if dir == "." {
+		dir = ""
+	}
+	return dir, filepath.Base(path)
+}
+
+// safListingGen counts the changes made through any SAF filesystem. A cached
+// directory listing is only trusted while the count is what it was when the
+// listing was taken.
+//
+// It is shared rather than per filesystem because several filesystems reach
+// the same files: the folder as the model sees it, the copy the versioner
+// keeps, the versions directory, and the common-prefix one that
+// osutil.RenameOrCopy builds to move a file between those two.
+var safListingGen atomic.Uint64
+
+// listingsChanged is called by everything that adds, removes, moves or
+// rewrites an entry, once the change is made, so that no later Stat is
+// answered from a listing taken before it.
+func listingsChanged() {
+	safListingGen.Add(1)
+}
 
 // --- Stat / Lstat ---
 
@@ -69,7 +162,7 @@ func (f *safFilesystem) stat(name string) (safStatJSON, error) {
 		}
 		base := filepath.Base(name)
 		f.recentMu.Lock()
-		if f.recentDir == parent && f.recentEntries != nil {
+		if f.recentDir == parent && f.recentEntries != nil && f.recentGen == safListingGen.Load() {
 			if cached, ok := f.recentEntries[base]; ok {
 				f.recentMu.Unlock()
 				cached.Name = base
@@ -80,7 +173,7 @@ func (f *safFilesystem) stat(name string) (safStatJSON, error) {
 		f.recentMu.Unlock()
 	}
 
-	raw, err := f.bridge.StatJSON(f.treeURI, name)
+	raw, err := f.bridge.StatJSON(f.treeURI, f.inTree(name))
 	if err != nil {
 		return safStatJSON{}, err
 	}
@@ -123,33 +216,29 @@ func (f *safFilesystem) OpenFile(name string, flags int, _ fs.FileMode) (fs.File
 	mode := flagsToSAFMode(flags)
 	if flags&os.O_CREATE != 0 {
 		// ensure file exists first
-		name = cleanRel(name)
 		_, statErr := f.stat(name)
 		if errors.Is(statErr, fs.ErrNotExist) {
-			dir := filepath.Dir(name)
-			if dir == "." {
-				dir = ""
-			}
-			base := filepath.Base(name)
+			dir, base := f.inTreeSplit(name)
 			_, err := f.bridge.CreateFile(f.treeURI, dir, base, "application/octet-stream")
 			if err != nil {
 				return nil, err
 			}
 		}
 	}
+	// Opening for write may truncate; closing the file accounts for what
+	// is written to it afterwards.
+	if mode != "r" {
+		defer listingsChanged()
+	}
 	return f.openFile(name, mode)
 }
 
 func (f *safFilesystem) Create(name string) (fs.File, error) {
-	name = cleanRel(name)
-	dir := filepath.Dir(name)
-	if dir == "." {
-		dir = ""
-	}
-	base := filepath.Base(name)
+	dir, base := f.inTreeSplit(name)
+	defer listingsChanged()
 	// delete existing file if present (Create = truncate)
 	if _, err := f.stat(name); err == nil {
-		_ = f.bridge.Delete(f.treeURI, name)
+		_ = f.bridge.Delete(f.treeURI, f.inTree(name))
 	}
 	_, err := f.bridge.CreateFile(f.treeURI, dir, base, "application/octet-stream")
 	if err != nil {
@@ -160,51 +249,65 @@ func (f *safFilesystem) Create(name string) (fs.File, error) {
 
 func (f *safFilesystem) openFile(name, mode string) (fs.File, error) {
 	name = cleanRel(name)
-	fd, err := f.bridge.OpenFd(f.treeURI, name, mode)
+	inTree := f.inTree(name)
+	fd, err := f.bridge.OpenFd(f.treeURI, inTree, mode)
 	if err != nil {
 		return nil, wrapNotFound(err)
 	}
-	return newSAFFile(fd, name, f.treeURI, f.bridge), nil
+	return newSAFFile(fd, name, inTree, f.treeURI, f.bridge, mode != "r"), nil
 }
 
 // --- Directory operations ---
 
 func (f *safFilesystem) Mkdir(name string, _ fs.FileMode) error {
-	name = cleanRel(name)
-	dir := filepath.Dir(name)
-	if dir == "." {
-		dir = ""
-	}
-	base := filepath.Base(name)
+	dir, base := f.inTreeSplit(name)
+	defer listingsChanged()
 	_, err := f.bridge.CreateDir(f.treeURI, dir, base)
 	return err
 }
 
-func (f *safFilesystem) MkdirAll(name string, perm fs.FileMode) error {
-	name = cleanRel(name)
-	parts := strings.Split(name, "/")
+func (f *safFilesystem) MkdirAll(name string, _ fs.FileMode) error {
+	// Walk down from the tree root rather than from this filesystem's
+	// root: when rooted at a sub-path the root itself may not exist yet,
+	// and MkdirAll(".") is how the versioner creates .stversions.
+	defer listingsChanged()
 	cur := ""
-	for _, p := range parts {
+	for _, p := range strings.Split(f.inTree(name), "/") {
 		if p == "" || p == "." {
 			continue
 		}
+		parent := cur
 		if cur == "" {
 			cur = p
 		} else {
 			cur = cur + "/" + p
 		}
-		if _, err := f.stat(cur); err != nil {
-			if err := f.Mkdir(cur, perm); err != nil {
-				return err
-			}
+		if f.existsInTree(cur) {
+			continue
+		}
+		if _, err := f.bridge.CreateDir(f.treeURI, parent, p); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
+// existsInTree reports whether a path relative to the tree root exists.
+func (f *safFilesystem) existsInTree(inTree string) bool {
+	raw, err := f.bridge.StatJSON(f.treeURI, inTree)
+	if err != nil {
+		return false
+	}
+	s, err := parseStat(raw)
+	return err == nil && s.Exists
+}
+
 func (f *safFilesystem) DirNames(name string) ([]string, error) {
 	name = cleanRel(name)
-	raw, err := f.bridge.ListChildrenJSON(f.treeURI, name)
+	// Read before listing: a change that lands while the listing is being
+	// taken must invalidate it too.
+	gen := safListingGen.Load()
+	raw, err := f.bridge.ListChildrenJSON(f.treeURI, f.inTree(name))
 	if err != nil {
 		return nil, err
 	}
@@ -222,6 +325,7 @@ func (f *safFilesystem) DirNames(name string) ([]string, error) {
 	f.recentMu.Lock()
 	f.recentDir = name
 	f.recentEntries = cache
+	f.recentGen = gen
 	f.recentMu.Unlock()
 
 	names := make([]string, 0, len(entries))
@@ -235,18 +339,38 @@ func (f *safFilesystem) DirNames(name string) ([]string, error) {
 // --- Remove ---
 
 func (f *safFilesystem) Remove(name string) error {
-	return wrapNotFound(f.bridge.Delete(f.treeURI, cleanRel(name)))
+	defer listingsChanged()
+	return wrapNotFound(f.bridge.Delete(f.treeURI, f.inTree(name)))
 }
 
 func (f *safFilesystem) RemoveAll(name string) error {
 	// SAF Delete is recursive for directories
-	return wrapNotFound(f.bridge.Delete(f.treeURI, cleanRel(name)))
+	defer listingsChanged()
+	return wrapNotFound(f.bridge.Delete(f.treeURI, f.inTree(name)))
 }
 
 // --- Rename ---
 
 func (f *safFilesystem) Rename(oldname, newname string) error {
-	return wrapNotFound(f.bridge.Rename(f.treeURI, cleanRel(oldname), cleanRel(newname)))
+	defer listingsChanged()
+	return wrapNotFound(f.bridge.Rename(f.treeURI, f.renameInTree(oldname), f.renameInTree(newname)))
+}
+
+// renameInTree resolves a Rename argument to a path relative to the tree
+// root. Normally the argument is a name relative to this filesystem.
+//
+// The exception is osutil.RenameOrCopy moving a file between two
+// filesystems, as the versioner does between a folder and its .stversions.
+// It opens a filesystem at the common prefix of the two URIs and renames
+// with names that still carry the whole, path-cleaned URI in front, e.g.
+// "content:/authority/tree/id/.stversions/a~20260101-120000.txt". Recognise
+// this filesystem's own URI there and drop it, so the file is moved within
+// the tree instead of failing over to a full copy.
+func (f *safFilesystem) renameInTree(name string) string {
+	if rest, ok := strings.CutPrefix(filepath.Clean(name), filepath.Clean(f.uri)+"/"); ok {
+		name = rest
+	}
+	return f.inTree(name)
 }
 
 // --- Times / Permissions ---
@@ -256,7 +380,7 @@ func (f *safFilesystem) Chmod(_ string, _ fs.FileMode) error { return nil }
 func (f *safFilesystem) Lchown(_ string, _, _ string) error { return nil }
 
 func (f *safFilesystem) Chtimes(name string, _ time.Time, mtime time.Time) error {
-	return f.bridge.SetLastModified(f.treeURI, cleanRel(name), mtime.UnixMilli())
+	return f.bridge.SetLastModified(f.treeURI, f.inTree(name), mtime.UnixMilli())
 }
 
 // --- Symlinks (unsupported) ---
@@ -419,7 +543,7 @@ func (f *safFilesystem) SetXattr(_ string, _ []protocol.Xattr, _ fs.XattrFilter)
 func (f *safFilesystem) StatBatch(paths []string) ([]fs.FileInfo, error) {
 	cleaned := make([]string, len(paths))
 	for i, p := range paths {
-		cleaned[i] = cleanRel(p)
+		cleaned[i] = f.inTree(p)
 	}
 	pathsJSON, err := json.Marshal(cleaned)
 	if err != nil {
