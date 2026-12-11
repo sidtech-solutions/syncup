@@ -484,8 +484,8 @@ func (m *MobileAPI) RemoveDir(path string) string {
 }
 
 // ExportConfig zips config.xml, cert.pem, key.pem from srcDataDir to
-// dstZipPath. extrasJSON is `[{"name":..., "path":...}, ...]` of additional
-// root-level entries.
+// dstZipPath, plus auto-paused.json when there is one. extrasJSON is
+// `[{"name":..., "path":...}, ...]` of additional root-level entries.
 func (m *MobileAPI) ExportConfig(srcDataDir, dstZipPath, extrasJSON string) string {
 	if srcDataDir == "" {
 		srcDataDir = currentDataDir()
@@ -535,6 +535,18 @@ func (m *MobileAPI) ExportConfig(srcDataDir, dstZipPath, extrasJSON string) stri
 			return marshalErr(err)
 		}
 	}
+	// While sync is suspended by a run condition, config.xml has those
+	// folders saved as paused. Ship the record of which ones they are, so
+	// that whoever imports this resumes them rather than inheriting them
+	// as paused for good.
+	autoPausedPath := filepath.Join(srcDataDir, autoPausedFileName)
+	if _, err := os.Stat(autoPausedPath); err == nil {
+		if err := addBackupFile(w, autoPausedPath, autoPausedFileName); err != nil {
+			_ = w.Close()
+			os.Remove(dstZipPath)
+			return marshalErr(err)
+		}
+	}
 	for _, e := range extras {
 		if err := addBackupFile(w, e.Path, e.Name); err != nil {
 			_ = w.Close()
@@ -551,8 +563,8 @@ func (m *MobileAPI) ExportConfig(srcDataDir, dstZipPath, extrasJSON string) stri
 }
 
 // ImportConfig extracts config.xml, cert.pem, key.pem (required) plus
-// https-cert.pem, https-key.pem, syncup-prefs.json, syncup-async.json
-// (optional) from srcZipPath into dstDataDir. Syncthing-Fork extras
+// https-cert.pem, https-key.pem, auto-paused.json, syncup-prefs.json,
+// syncup-async.json (optional) from srcZipPath into dstDataDir. Syncthing-Fork extras
 // (sharedpreferences.dat, files under index-v2) are skipped. password
 // decrypts AES-encrypted archives; pass empty for unencrypted. Existing
 // files are renamed to .bak and rolled back on failure. Daemon must be
@@ -684,6 +696,13 @@ func (m *MobileAPI) ImportConfig(srcZipPath, dstDataDir, password string) string
 	for _, n := range backedUp {
 		os.Remove(filepath.Join(dstDataDir, n+".bak"))
 	}
+	// A record of auto-paused folders belongs to the config it was written
+	// for. If the archive didn't bring one, drop the one left by the config
+	// just replaced, or it would resume folders the imported config has
+	// paused on purpose.
+	if _, ok := staged[autoPausedFileName]; !ok {
+		os.Remove(filepath.Join(dstDataDir, autoPausedFileName))
+	}
 
 	_, importedPrefs := staged[prefsFileName]
 	_, importedAsync := staged[asyncFileName]
@@ -699,14 +718,15 @@ func (m *MobileAPI) ImportConfig(srcZipPath, dstDataDir, password string) string
 func backupWantedFile(base string) (string, bool) {
 	switch base {
 	case configFileName, certFileName, keyFileName,
-		httpsCertFileName, httpsKeyFileName, prefsFileName, asyncFileName:
+		httpsCertFileName, httpsKeyFileName, autoPausedFileName,
+		prefsFileName, asyncFileName:
 		return base, true
 	}
 	return "", false
 }
 
 var backupFiles = []string{configFileName, certFileName, keyFileName}
-var optionalBackupFiles = []string{httpsCertFileName, httpsKeyFileName, prefsFileName, asyncFileName}
+var optionalBackupFiles = []string{httpsCertFileName, httpsKeyFileName, autoPausedFileName, prefsFileName, asyncFileName}
 
 const (
 	httpsCertFileName = "https-cert.pem"
