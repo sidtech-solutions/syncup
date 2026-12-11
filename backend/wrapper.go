@@ -2,6 +2,7 @@ package gobridge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +33,11 @@ const (
 	certFileName   = "cert.pem"
 	keyFileName    = "key.pem"
 	lockFileName   = "syncthing.lock"
+
+	// autoPausedFileName lives in the data dir and lists the IDs of the
+	// folders SetSuspended paused, so that they can be told apart from
+	// the ones the user paused. See Client.autoPaused.
+	autoPausedFileName = "auto-paused.json"
 )
 
 type Client struct {
@@ -48,9 +55,12 @@ type Client struct {
 	dataDir     string
 	foldersRoot string
 
-	// auto-paused by run-condition monitor; resumed together on SetSuspended(false).
-	// in-memory, so a restart drops the set and auto-paused folders stay paused
-	// until the next condition cycle (toggle wifi-only to recover).
+	// Folders paused by the run-condition monitor; resumed together on
+	// SetSuspended(false). Mirrored to autoPausedFileName, because the paused
+	// state itself is saved in config.xml: without the record on disk a
+	// daemon that restarts while suspended can no longer tell these folders
+	// from user-paused ones and leaves them paused for good
+	// (siddarthkay/syncup#68). nil until first loaded from disk.
 	autoPaused map[string]bool
 }
 
@@ -314,7 +324,7 @@ func (c *Client) SetSuspended(suspended bool) error {
 		return errors.New("config not loaded")
 	}
 	if c.autoPaused == nil {
-		c.autoPaused = make(map[string]bool)
+		c.autoPaused = loadAutoPaused(c.dataDir)
 	}
 	waiter, err := c.config.Modify(func(conf *config.Configuration) {
 		for i := range conf.Folders {
@@ -324,19 +334,84 @@ func (c *Client) SetSuspended(suspended bool) error {
 					c.autoPaused[f.ID] = true
 					f.Paused = true
 				}
-			} else {
-				if c.autoPaused[f.ID] {
-					f.Paused = false
-					delete(c.autoPaused, f.ID)
-				}
+			} else if c.autoPaused[f.ID] {
+				f.Paused = false
 			}
 		}
 	})
 	if err != nil {
 		return err
 	}
+	if suspended {
+		// The record has to be on disk before the paused folders are, or
+		// a crash in between leaves them paused with nothing to say why.
+		// Failing to write it is not a reason to keep syncing against
+		// the user's conditions, though.
+		if err := saveAutoPaused(c.dataDir, c.autoPaused); err != nil {
+			slog.Error("saving auto-paused folders failed", "err", err)
+		}
+	}
 	waiter.Wait()
-	return c.config.Save()
+	if err := c.config.Save(); err != nil {
+		return err
+	}
+	if !suspended {
+		// Same ordering the other way around: only forget the folders
+		// once they are saved as resumed.
+		clear(c.autoPaused)
+		if err := saveAutoPaused(c.dataDir, c.autoPaused); err != nil {
+			slog.Error("clearing auto-paused folders failed", "err", err)
+		}
+	}
+	return nil
+}
+
+// loadAutoPaused reads the folder IDs recorded by saveAutoPaused. A missing
+// or unreadable record means no folders.
+func loadAutoPaused(dataDir string) map[string]bool {
+	set := make(map[string]bool)
+	data, err := os.ReadFile(filepath.Join(dataDir, autoPausedFileName))
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			slog.Warn("reading auto-paused folders failed", "err", err)
+		}
+		return set
+	}
+	var ids []string
+	if err := json.Unmarshal(data, &ids); err != nil {
+		slog.Warn("ignoring unreadable auto-paused folders", "err", err)
+		return set
+	}
+	for _, id := range ids {
+		set[id] = true
+	}
+	return set
+}
+
+// saveAutoPaused replaces the record in dataDir with the given folder IDs.
+// An empty set removes it.
+func saveAutoPaused(dataDir string, set map[string]bool) error {
+	path := filepath.Join(dataDir, autoPausedFileName)
+	if len(set) == 0 {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	ids := make([]string, 0, len(set))
+	for id := range set {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	data, err := json.Marshal(ids)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func (c *Client) APIKey() string           { return c.apiKey }

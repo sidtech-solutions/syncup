@@ -257,3 +257,82 @@ func TestImportConfig_RollbackOnInvalidConfig(t *testing.T) {
 		}
 	}
 }
+
+// A backup taken while sync is suspended has the suspended folders saved as
+// paused in config.xml. The record of which ones they are has to travel with
+// it, and a record must never outlive the config it was written for.
+func TestImportConfig_AutoPausedRecord(t *testing.T) {
+	writeDataDir := func(t *testing.T, dir string, autoPaused string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		files := map[string]string{
+			configFileName: minimalConfigXML,
+			certFileName:   minimalCertPEM,
+			keyFileName:    minimalKeyPEM,
+		}
+		if autoPaused != "" {
+			files[autoPausedFileName] = autoPaused
+		}
+		for name, data := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	roundTrip := func(t *testing.T, src, dst string) {
+		t.Helper()
+		zipPath := filepath.Join(t.TempDir(), "backup.zip")
+		api := NewMobileAPI()
+		if out := api.ExportConfig(src, zipPath, ""); strings.Contains(out, `"error"`) {
+			t.Fatalf("export failed: %s", out)
+		}
+		if out := api.ImportConfig(zipPath, dst, ""); strings.Contains(out, `"error"`) {
+			t.Fatalf("import failed: %s", out)
+		}
+	}
+
+	t.Run("travels with the backup", func(t *testing.T) {
+		dir := t.TempDir()
+		src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+		writeDataDir(t, src, `["photos"]`)
+
+		roundTrip(t, src, dst)
+
+		got, err := os.ReadFile(filepath.Join(dst, autoPausedFileName))
+		if err != nil {
+			t.Fatalf("expected %s in dst: %v", autoPausedFileName, err)
+		}
+		if string(got) != `["photos"]` {
+			t.Errorf("%s = %s, want [\"photos\"]", autoPausedFileName, got)
+		}
+	})
+
+	t.Run("replaces the one already there", func(t *testing.T) {
+		dir := t.TempDir()
+		src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+		writeDataDir(t, src, `["photos"]`)
+		writeDataDir(t, dst, `["notes"]`)
+
+		roundTrip(t, src, dst)
+
+		got, _ := os.ReadFile(filepath.Join(dst, autoPausedFileName))
+		if string(got) != `["photos"]` {
+			t.Errorf("%s = %s, want [\"photos\"]", autoPausedFileName, got)
+		}
+	})
+
+	t.Run("stale one is dropped when the backup has none", func(t *testing.T) {
+		dir := t.TempDir()
+		src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+		writeDataDir(t, src, "")
+		writeDataDir(t, dst, `["notes"]`)
+
+		roundTrip(t, src, dst)
+
+		if _, err := os.Stat(filepath.Join(dst, autoPausedFileName)); !os.IsNotExist(err) {
+			t.Errorf("stale %s should be removed on import (stat err = %v)", autoPausedFileName, err)
+		}
+	})
+}
